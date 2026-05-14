@@ -4,6 +4,7 @@
 
 import argparse
 import asyncio
+import collections
 import json
 import queue
 import multiprocessing
@@ -26,6 +27,9 @@ import huggingface_hub
 
 SAMPLE_RATE = 24000
 CHANNELS = 1
+FRAME_SIZE = 1920
+FRAME_DURATION_MS = 1000 * FRAME_SIZE / SAMPLE_RATE
+DEFAULT_MIMI_MAX_SEQ_LEN = 8192
 
 
 def hf_hub_download(repo, path: str) -> str:
@@ -52,9 +56,144 @@ class PrinterType(Enum):
     QSIZE = 9
 
 
+def _format_audio_device(device: tp.Any, kind: str) -> str:
+    selected = device
+    if selected is None:
+        default = _default_audio_device(kind)
+        selected = None if default in (None, -1) else default
+    try:
+        info = sd.query_devices(selected, kind=kind)
+        hostapi = sd.query_hostapis(info["hostapi"])["name"]
+        channels = info[f"max_{kind}_channels"]
+        rate = info["default_samplerate"]
+        prefix = f"{selected}: " if selected is not None else "default: "
+        return (
+            f"{prefix}{info['name']} "
+            f"({hostapi}, {channels} ch, default {rate:.0f} Hz)"
+        )
+    except Exception as exc:
+        return (
+            f"{selected if selected is not None else 'default'} "
+            f"(details unavailable: {exc})"
+        )
+
+
+def _default_audio_device(kind: str) -> tp.Any:
+    default = sd.default.device
+    if isinstance(default, (list, tuple)):
+        return default[0 if kind == "input" else 1]
+    return default
+
+
+def _parse_audio_device(device: str) -> int | str:
+    try:
+        return int(device)
+    except ValueError:
+        return device
+
+
+def list_audio_devices() -> None:
+    print(sd.query_devices())
+
+
+class PerfStats:
+    def __init__(self):
+        self.active: dict[str, float] = {}
+        self.durations: dict[str, list[float]] = {
+            "encode": [],
+            "model": [],
+            "decode": [],
+        }
+        self.input_to_model_ms: list[float] = []
+        self.input_to_audio_ms: list[float] = []
+        self.pending_model_inputs: collections.deque[float] = collections.deque()
+        self.pending_audio_inputs: collections.deque[float] = collections.deque()
+        self.qsizes: list[int] = []
+        self.lags = 0
+        self.first_time: float | None = None
+        self.last_time: float | None = None
+
+    def add(self, e: dict[str, tp.Any]):
+        now = e["time"]
+        if self.first_time is None:
+            self.first_time = now
+        self.last_time = now
+        event = e["event"]
+        if event == "input":
+            self.pending_model_inputs.append(now)
+            self.pending_audio_inputs.append(now)
+        elif event == "lag":
+            self.lags += 1
+        elif event == "qsize":
+            self.qsizes.append(e["qsize"])
+        elif event in ("encode", "s_get", "decode"):
+            key = {"encode": "encode", "s_get": "model", "decode": "decode"}[event]
+            self.active[key] = now
+        elif event in ("encoded", "s_put", "decoded"):
+            key = {"encoded": "encode", "s_put": "model", "decoded": "decode"}[event]
+            start = self.active.pop(key, None)
+            if start is not None:
+                self.durations[key].append(1000 * (now - start))
+            if event == "s_put" and self.pending_model_inputs:
+                self.input_to_model_ms.append(
+                    1000 * (now - self.pending_model_inputs.popleft())
+                )
+            elif event == "decoded" and self.pending_audio_inputs:
+                self.input_to_audio_ms.append(
+                    1000 * (now - self.pending_audio_inputs.popleft())
+                )
+
+    def summary_lines(self, final: bool = False) -> list[str]:
+        lines = []
+        label = "final" if final else "current"
+        elapsed = None
+        if self.first_time is not None and self.last_time is not None:
+            elapsed = max(self.last_time - self.first_time, 1e-9)
+            lines.append(f"[PERF] {label}: elapsed {elapsed:.1f}s, lags {self.lags}")
+        else:
+            lines.append(f"[PERF] {label}: no events yet")
+
+        for key in ("encode", "model", "decode"):
+            values = self.durations[key]
+            if not values:
+                lines.append(f"[PERF] {key}: no completed spans")
+                continue
+            arr = np.array(values, dtype=np.float64)
+            rtf = arr.mean() / FRAME_DURATION_MS
+            lines.append(
+                f"[PERF] {key}: n={len(values)}, avg={arr.mean():.1f}ms, "
+                f"p50={np.percentile(arr, 50):.1f}ms, p95={np.percentile(arr, 95):.1f}ms, "
+                f"max={arr.max():.1f}ms, rtf={rtf:.2f}x"
+            )
+
+        model_steps = len(self.durations["model"])
+        if elapsed is not None and model_steps:
+            lines.append(
+                f"[PERF] throughput: {model_steps / elapsed:.2f} model steps/s "
+                f"({1000 / FRAME_DURATION_MS:.2f} needed for realtime)"
+            )
+        for label, values in (
+            ("input->model_output", self.input_to_model_ms),
+            ("input->decoded_audio", self.input_to_audio_ms),
+        ):
+            if values:
+                arr = np.array(values, dtype=np.float64)
+                lines.append(
+                    f"[PERF] {label}: n={len(values)}, avg={arr.mean():.1f}ms, "
+                    f"p50={np.percentile(arr, 50):.1f}ms, "
+                    f"p95={np.percentile(arr, 95):.1f}ms, max={arr.max():.1f}ms"
+                )
+        if self.qsizes:
+            arr = np.array(self.qsizes, dtype=np.float64)
+            lines.append(
+                f"[PERF] output queue: avg={arr.mean():.1f}, max={int(arr.max())}"
+            )
+        return lines
+
+
 def full_warmup(audio_tokenizer, client_to_server, server_to_client):
     for i in range(4):
-        pcm_data = np.array([0.0] * 1920).astype(np.float32)
+        pcm_data = np.array([0.0] * FRAME_SIZE).astype(np.float32)
         audio_tokenizer.encode(pcm_data)
         while True:
             time.sleep(0.01)
@@ -152,13 +291,41 @@ def client(printer_q, client_to_server, server_to_client, args):
         )
     input_queue = queue.Queue()
     output_queue = queue.Queue()
-    audio_tokenizer = rustymimi.StreamTokenizer(mimi_file)  # type: ignore
+    audio_tokenizer = rustymimi.StreamTokenizer(  # type: ignore
+        mimi_file, max_seq_len=args.mimi_max_seq_len
+    )
     start = server_to_client.get()
     printer_q.put_nowait(
         (PrinterType.INFO, f"[CLIENT] received '{start}' from server, starting...")
     )
 
     full_warmup(audio_tokenizer, client_to_server, server_to_client)
+    printer_q.put_nowait(
+        (
+            PrinterType.INFO,
+            f"[AUDIO] input device: {_format_audio_device(args.input_device, 'input')}",
+        )
+    )
+    printer_q.put_nowait(
+        (
+            PrinterType.INFO,
+            f"[AUDIO] output device: {_format_audio_device(args.output_device, 'output')}",
+        )
+    )
+    printer_q.put_nowait(
+        (
+            PrinterType.INFO,
+            f"[AUDIO] sample_rate={SAMPLE_RATE}Hz, channels={CHANNELS}, "
+            f"blocksize={FRAME_SIZE} ({FRAME_DURATION_MS:.0f}ms)",
+        )
+    )
+    printer_q.put_nowait(
+        (
+            PrinterType.INFO,
+            f"[AUDIO] mimi_max_seq_len={args.mimi_max_seq_len} "
+            f"(~{args.mimi_max_seq_len / 25:.0f}s of Mimi transformer context)",
+        )
+    )
 
     async def send_loop():
         while True:
@@ -179,13 +346,42 @@ def client(printer_q, client_to_server, server_to_client, args):
             printer_q.put_nowait((PrinterType.EVENT, "decoded"))
             output_queue.put_nowait(data)
 
+    input_token_frames = 0
+    input_codebook_tokens = 0
+    last_input_token_log = time.time()
+    input_level_sum_squares = 0.0
+    input_level_samples = 0
+    input_level_peak = 0.0
+    input_active_frames = 0
+    last_input_level_log = time.time()
+
     async def send_loop2():
+        nonlocal input_token_frames, input_codebook_tokens, last_input_token_log
         while True:
             data = audio_tokenizer.get_encoded()
             if data is None:
                 await asyncio.sleep(0.001)
                 continue
+            shape = data.shape
+            if len(shape) == 2:
+                input_token_frames += shape[1]
+                input_codebook_tokens += data.size
+            else:
+                input_codebook_tokens += data.size
             printer_q.put_nowait((PrinterType.EVENT, "encoded"))
+            now = time.time()
+            if (
+                args.input_token_log_interval > 0
+                and now - last_input_token_log >= args.input_token_log_interval
+            ):
+                printer_q.put_nowait(
+                    (
+                        PrinterType.INFO,
+                        f"[AUDIO] input encoded: frames={input_token_frames}, "
+                        f"codebook_tokens={input_codebook_tokens}, last_shape={shape}",
+                    )
+                )
+                last_input_token_log = now
             client_to_server.put_nowait(data)
 
     async def recv_loop2():
@@ -198,20 +394,60 @@ def client(printer_q, client_to_server, server_to_client, args):
             printer_q.put_nowait((PrinterType.EVENT, "decode"))
             audio_tokenizer.decode(audio_tokens)
 
-    def on_input(in_data, frames, time, status):
+    def on_input(in_data, frames, time_info, status):
+        nonlocal input_level_sum_squares, input_level_samples, input_level_peak
+        nonlocal input_active_frames, last_input_level_log
+        if status:
+            printer_q.put_nowait((PrinterType.WARNING, f"[AUDIO] input status: {status}"))
         in_data = in_data[:, 0].astype(np.float32)
+        printer_q.put_nowait((PrinterType.EVENT, "input"))
+        if args.input_level_stats:
+            block_rms = float(np.sqrt(np.mean(in_data * in_data)))
+            block_peak = float(np.max(np.abs(in_data)))
+            input_level_sum_squares += float(np.sum(in_data * in_data))
+            input_level_samples += in_data.size
+            input_level_peak = max(input_level_peak, block_peak)
+            if block_rms >= args.input_level_threshold:
+                input_active_frames += 1
+            now = time.time()
+            if (
+                args.input_level_log_interval > 0
+                and now - last_input_level_log >= args.input_level_log_interval
+                and input_level_samples > 0
+            ):
+                rms = np.sqrt(input_level_sum_squares / input_level_samples)
+                active = input_active_frames > 0
+                printer_q.put_nowait(
+                    (
+                        PrinterType.INFO,
+                        f"[AUDIO] input level: rms={rms:.5f}, "
+                        f"peak={input_level_peak:.5f}, active={active}, "
+                        f"active_frames={input_active_frames}",
+                    )
+                )
+                input_level_sum_squares = 0.0
+                input_level_samples = 0
+                input_level_peak = 0.0
+                input_active_frames = 0
+                last_input_level_log = now
         input_queue.put_nowait(in_data)
 
     in_stream = sd.InputStream(
-        samplerate=SAMPLE_RATE, channels=CHANNELS, blocksize=1920, callback=on_input
+        samplerate=SAMPLE_RATE,
+        channels=CHANNELS,
+        blocksize=FRAME_SIZE,
+        device=args.input_device,
+        callback=on_input,
     )
 
     cnt_output = 0
     last_qsize = 0
 
-    def on_output(out_data, frames, time, status):
+    def on_output(out_data, frames, time_info, status):
         nonlocal cnt_output, last_qsize
-        assert out_data.shape == (1920, 1), out_data.shape
+        if status:
+            printer_q.put_nowait((PrinterType.WARNING, f"[AUDIO] output status: {status}"))
+        assert out_data.shape == (FRAME_SIZE, 1), out_data.shape
         cnt_output += 1
         qsize = output_queue.qsize()
         if last_qsize != qsize:
@@ -220,7 +456,7 @@ def client(printer_q, client_to_server, server_to_client, args):
         try:
             pcm_data = output_queue.get(block=False)
             # TODO: handle other shapes by using some form of fifo/ring buffer.
-            assert pcm_data.shape == (1920,), pcm_data.shape
+            assert pcm_data.shape == (FRAME_SIZE,), pcm_data.shape
             out_data[:, 0] = pcm_data
         except queue.Empty:
             if cnt_output > 3:
@@ -230,7 +466,8 @@ def client(printer_q, client_to_server, server_to_client, args):
     out_stream = sd.OutputStream(
         samplerate=SAMPLE_RATE,
         channels=CHANNELS,
-        blocksize=1920,
+        blocksize=FRAME_SIZE,
+        device=args.output_device,
         callback=on_output,
     )
 
@@ -252,8 +489,68 @@ def main():
     parser.add_argument("-q", "--quantized", type=int, choices=[4, 8])
     parser.add_argument("--steps", default=4000, type=int)
     parser.add_argument("--hf-repo", type=str, default=None)
+    parser.add_argument(
+        "--mimi-max-seq-len",
+        type=int,
+        default=None,
+        help=(
+            "Maximum Mimi transformer sequence length. Defaults to a value large "
+            "enough for --steps; increase together with --steps for longer runs."
+        ),
+    )
+    parser.add_argument(
+        "--input-device",
+        type=_parse_audio_device,
+        default=None,
+        help="Input audio device index or name. Defaults to sounddevice's default input.",
+    )
+    parser.add_argument(
+        "--output-device",
+        type=_parse_audio_device,
+        default=None,
+        help="Output audio device index or name. Defaults to sounddevice's default output.",
+    )
+    parser.add_argument(
+        "--list-audio-devices",
+        action="store_true",
+        help="List sounddevice audio devices and exit.",
+    )
+    parser.add_argument(
+        "--stats-interval",
+        default=10.0,
+        type=float,
+        help="Print cumulative performance stats every N seconds. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--input-token-log-interval",
+        default=2.0,
+        type=float,
+        help="Print cumulative input audio token counts every N seconds. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--input-level-stats",
+        action="store_true",
+        help="Print microphone RMS/peak level stats.",
+    )
+    parser.add_argument(
+        "--input-level-log-interval",
+        default=1.0,
+        type=float,
+        help="Print microphone RMS/peak level every N seconds when --input-level-stats is set.",
+    )
+    parser.add_argument(
+        "--input-level-threshold",
+        default=0.01,
+        type=float,
+        help="RMS threshold used to mark an input audio frame as active.",
+    )
 
     args = parser.parse_args()
+    if args.list_audio_devices:
+        list_audio_devices()
+        return
+    if args.mimi_max_seq_len is None:
+        args.mimi_max_seq_len = max(DEFAULT_MIMI_MAX_SEQ_LEN, 2 * (args.steps + 16))
 
     if args.hf_repo is None:
         if args.quantized == 8:
@@ -285,12 +582,15 @@ def main():
     p1.start()
     p2.start()
     events = []
+    stats = PerfStats()
+    last_stats = time.time()
 
     try:
         while p1.is_alive() and p2.is_alive():
             time.sleep(0.001)
             try:
                 ty, value = printer_q.get_nowait()
+                event = None
                 if ty == PrinterType.TOKEN:
                     printer.print_token(value)
                 elif ty == PrinterType.PENDING:
@@ -303,21 +603,32 @@ def main():
                     printer.log("error", value)
                 elif ty == PrinterType.LAG:
                     printer.print_lag()
-                    events.append({"event": "lag", "time": time.time()})
+                    event = {"event": "lag", "time": time.time()}
                 elif ty == PrinterType.HEADER:
                     printer.print_header()
                 elif ty == PrinterType.EVENT:
-                    events.append({"event": value, "time": time.time()})
+                    event = {"event": value, "time": time.time()}
                 elif ty == PrinterType.QSIZE:
-                    events.append(
-                        {"event": "qsize", "qsize": value, "time": time.time()}
-                    )
+                    event = {"event": "qsize", "qsize": value, "time": time.time()}
+                if event is not None:
+                    events.append(event)
+                    stats.add(event)
+                if (
+                    args.stats_interval > 0
+                    and time.time() - last_stats >= args.stats_interval
+                ):
+                    for line in stats.summary_lines():
+                        printer.log("info", line)
+                    last_stats = time.time()
             except queue.Empty:
                 continue
     except KeyboardInterrupt:
         printer.log("warning", "Interrupting, exiting connection.")
         p1.terminate()
         p2.terminate()
+
+    for line in stats.summary_lines(final=True):
+        printer.log("info", line)
 
     printer.log("info", "saving trace")
     chrome_events = []
@@ -349,6 +660,9 @@ def main():
             name, ph = "qsize", "C"
             tid = 4
             args["qsize"] = e["qsize"]
+        elif event == "input":
+            name, ph = "input", "i"
+            tid = 1
         else:
             printer.log("warning", f"unknown event {event}")
         chrome_events.append(
